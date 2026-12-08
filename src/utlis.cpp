@@ -45,11 +45,14 @@ void utlis::setup_easyhandle(CURL *&handle, std::string& response)
 	curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, +chunk_inc);
 	curl_easy_setopt(handle, CURLOPT_WRITEDATA, &response);
 	curl_easy_setopt(handle, CURLOPT_USERAGENT, "MyCrawler/1.0");
-	curl_easy_setopt(handle, CURLOPT_TIMEOUT, 5L); // setup 5 secs error
+	curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 20'000L); // setup 10 secs timeout 
+	curl_easy_setopt(handle, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(5 * 1024 * 1024)); // 5 MB limit to request size
 	curl_easy_setopt(handle, CURLOPT_FAILONERROR, 1L); // fail on 400 requests
 	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 1L);
-	curl_easy_setopt(handle, CURLOPT_MAXREDIRS, 10L);
+	curl_easy_setopt(handle, CURLOPT_MAXREDIRS, 5L);
 	curl_easy_setopt(handle, CURLOPT_ACCEPT_ENCODING, "");
+
+	// new
 }
 
 bool utlis::do_request(CURL *handle, std::string& base_url, std::string& response)
@@ -111,7 +114,7 @@ static bool has_blocked_extension(const std::string &path)
 
 static bool normalize_link(const CURLU *base, std::string href, std::string& out)
 {
-	/*auto first = href.find_first_not_of(" \t\r\n\f");
+	auto first = href.find_first_not_of(" \t\r\n\f");
 	if (first == std::string::npos)
 		return false;
 	auto last = href.find_last_not_of(" \t\r\n\f");
@@ -126,7 +129,6 @@ static bool normalize_link(const CURLU *base, std::string href, std::string& out
 	for (size_t pos = 0; (pos = href.find(' ', pos)) != std::string::npos; pos +=3)
 		href.replace(pos, 1, "%20");
 
-		*/
 	CURLU *u = curl_url_dup(base); //make a private copy of base
 	if (!u)
 		return false;
@@ -284,7 +286,10 @@ void utlis::slave_work(CURLM *&shephard_handle,
 		if (drained)
 			cv.notify_all();
 
-		while (!local_taskQ.empty() || running_sheep > 0)
+		auto t0 = std::chrono::steady_clock::now();
+		std::unordered_map<int,int> fails;
+// while (!local_taskQ.empty() || running_sheep > 0)
+		while (!local_taskQ.empty())
 		{
 			for (auto& [handle, cur_sheep] : sheep_map)
 			{
@@ -329,6 +334,9 @@ void utlis::slave_work(CURLM *&shephard_handle,
 
 				auto& finished_sheep = sheep_map[finished_handle];
 
+				if (msg_code != CURLE_OK)
+					++fails[msg_code];
+
 				if (msg_code == CURLE_OK)
 				{
 					long httpStatus {0};
@@ -336,6 +344,7 @@ void utlis::slave_work(CURLM *&shephard_handle,
 					if (httpStatus >= 200 && httpStatus < 300)
 					{
 						crawl_count++;
+						//std::cout<<"current crawl count"<<crawl_count<<std::endl;
 						local_results.push_back({finished_sheep.url, finished_sheep.doc});
 					}
 				}
@@ -351,11 +360,19 @@ void utlis::slave_work(CURLM *&shephard_handle,
             		curl_multi_poll(shephard_handle, nullptr, 0, 1000, nullptr);
 
 		}
+		auto t1 = std::chrono::steady_clock::now();            // ADD
 
 		for (auto &doc : local_results)
 		{
 			extract_links(doc.url, doc.doc, local_extracted_links);
 		}
+		        auto t2 = std::chrono::steady_clock::now();            // ADD
+        std::cerr << "batch: docs=" << local_results.size()    // ADD
+                  << " download=" << std::chrono::duration<double>(t1 - t0).count()
+                  << "s parse=" << std::chrono::duration<double>(t2 - t1).count()
+                  << "s\n";
+        for (auto& [code, n] : fails) std::cerr << "  err" << code << "=" << n;
+std::cerr << "\n";
 
 		{
 			std::lock_guard<std::mutex> resLk(resMtx);
