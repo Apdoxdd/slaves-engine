@@ -50,8 +50,7 @@ void crawler::crawl()
         	{
         		double mins = std::chrono::duration<double>(
                           std::chrono::steady_clock::now() - start).count() / 60.0;
-        		std::cout << utlis::crawl_count / mins << " pages/min ("
-                  	<< utlis::crawl_count << " pages)(" << batches << ")\n";
+                                		utlis::print_report(mins, batches);
         
         		next_print += 1000;
        		 }
@@ -62,7 +61,7 @@ void crawler::crawl()
 
 void crawler::get_links_db()
 {
-	constexpr size_t BATCH = 2000;
+	constexpr size_t BATCH = 1000;
 	crawlerDBRead.clear();
 
 	std::vector<std::string> batch;

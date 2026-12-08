@@ -196,6 +196,35 @@ static bool normalize_link(const CURLU *base, std::string href, std::string& out
 	
 }
 
+static std::string host_of(const std::string& url)
+{
+	auto p = url.find("://");
+	size_t s = (p == std::string::npos) ? 0 : p + 3;
+	size_t e = url.find_first_of("/?#", s);
+	std::string h = url.substr(s, e == std::string::npos ? std::string::npos : e - s);
+	auto at = h.rfind('@');
+	if (at != std::string::npos) h = h.substr(at + 1);
+	return h;
+}
+
+void utlis::print_report(double mins, int batches)
+{
+	std::lock_guard<std::mutex> sl(stats.mtx);
+	unsigned long pages = crawl_count.load();
+	std::cout << (mins > 0 ? pages / mins : 0.0) << " pages/min (" << pages
+		<< " pages)(" << batches << " batches)\n";
+	std::cout << "  fail_timeout=" << stats.fail_timeout
+		<< " fail_http=" << stats.fail_http
+		<< " fail_other=" << stats.fail_other << "\n";
+	std::cout << "  parse_seconds=" << stats.parse_seconds
+		<< " download_seconds=" << stats.download_seconds
+		<< " ms/page=" << (stats.parsed_pages ? stats.parse_seconds * 1000.0 / stats.parsed_pages : 0.0) << "\n";
+	for (auto& [code, n] : stats.fail_codes) std::cout << "  code " << code << ": " << n << "\n";
+	for (auto& [st, n]   : stats.http_status) std::cout << "  http " << st << ": " << n << "\n";
+	for (auto& [h, n]    : stats.http_host)   if (n > 50) std::cout << "  host " << h << ": " << n << "\n";
+	std::cout.flush();
+}
+
 void utlis:: extract_links(std::string& base_url, std::string& response, std::set<std::string>& links)
 {
     htmlDocPtr doc = htmlReadMemory(
@@ -287,7 +316,6 @@ void utlis::slave_work(CURLM *&shephard_handle,
 			cv.notify_all();
 
 		auto t0 = std::chrono::steady_clock::now();
-		std::unordered_map<int,int> fails;
 // while (!local_taskQ.empty() || running_sheep > 0)
 		while (!local_taskQ.empty())
 		{
@@ -333,21 +361,34 @@ void utlis::slave_work(CURLM *&shephard_handle,
 				msg_code = message->data.result;
 
 				auto& finished_sheep = sheep_map[finished_handle];
+				//NEW
+								long httpStatus {0};
+				curl_easy_getinfo(finished_handle, CURLINFO_RESPONSE_CODE, &httpStatus);
 
-				if (msg_code != CURLE_OK)
-					++fails[msg_code];
-
-				if (msg_code == CURLE_OK)
+				bool success = (msg_code == CURLE_OK && httpStatus >= 200 && httpStatus < 300);
+				if (success)
 				{
-					long httpStatus {0};
-					curl_easy_getinfo(finished_handle, CURLINFO_RESPONSE_CODE, &httpStatus);
-					if (httpStatus >= 200 && httpStatus < 300)
-					{
-						crawl_count++;
-						//std::cout<<"current crawl count"<<crawl_count<<std::endl;
-						local_results.push_back({finished_sheep.url, finished_sheep.doc});
-					}
+					crawl_count++;
+					local_results.push_back({finished_sheep.url, finished_sheep.doc});
 				}
+				else
+				{
+					std::lock_guard<std::mutex> sl(stats.mtx);
+					if (msg_code != CURLE_OK)
+						++stats.fail_codes[msg_code];
+					if (msg_code == CURLE_OPERATION_TIMEDOUT)
+						++stats.fail_timeout;
+					else if (httpStatus >= 300 || msg_code == CURLE_HTTP_RETURNED_ERROR)
+					{
+						++stats.fail_http;
+						++stats.http_status[httpStatus];
+						++stats.http_host[host_of(finished_sheep.url)];
+					}
+					else
+						++stats.fail_other;
+				}
+				//NEW
+
 				curl_multi_remove_handle(shephard_handle, finished_handle);
 				finished_sheep.active = false;
 
@@ -360,19 +401,20 @@ void utlis::slave_work(CURLM *&shephard_handle,
             		curl_multi_poll(shephard_handle, nullptr, 0, 1000, nullptr);
 
 		}
-		auto t1 = std::chrono::steady_clock::now();            // ADD
+		//NEW
+				auto t1 = std::chrono::steady_clock::now();
 
 		for (auto &doc : local_results)
-		{
 			extract_links(doc.url, doc.doc, local_extracted_links);
+
+		auto t2 = std::chrono::steady_clock::now();
+		{
+			std::lock_guard<std::mutex> sl(stats.mtx);
+			stats.download_seconds += std::chrono::duration<double>(t1 - t0).count();
+			stats.parse_seconds    += std::chrono::duration<double>(t2 - t1).count();
+			stats.parsed_pages     += local_results.size();
 		}
-		        auto t2 = std::chrono::steady_clock::now();            // ADD
-        std::cerr << "batch: docs=" << local_results.size()    // ADD
-                  << " download=" << std::chrono::duration<double>(t1 - t0).count()
-                  << "s parse=" << std::chrono::duration<double>(t2 - t1).count()
-                  << "s\n";
-        for (auto& [code, n] : fails) std::cerr << "  err" << code << "=" << n;
-std::cerr << "\n";
+		//NEW
 
 		{
 			std::lock_guard<std::mutex> resLk(resMtx);
