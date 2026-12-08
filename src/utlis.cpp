@@ -317,7 +317,7 @@ void utlis::slave_work(CURLM *&shephard_handle,
 
 		auto t0 = std::chrono::steady_clock::now();
 // while (!local_taskQ.empty() || running_sheep > 0)
-		while (!local_taskQ.empty())
+		while (!local_taskQ.empty() || running_sheep > 0)
 		{
 			for (auto& [handle, cur_sheep] : sheep_map)
 			{
